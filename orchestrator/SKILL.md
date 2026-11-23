@@ -27,7 +27,7 @@ Execute this gate **before** planning, editing, or delegating anything:
 2. Check whether the user has explicitly assigned:
    - **Worker** — model/provider for code implementation (`role: "implementation"`).
    - **Default Reviewer** — plan conformance reviewer (commonly `"self"` = you, or a separate model).
-   - **Escalation Reviewer** — deep reviewer for risky slices (`role: "review"`, always run as a **separate fresh `delegate_task`** call, even if it uses the same model as you).
+   - **Escalation Reviewer** — deep reviewer for risky slices (`role: "review"`, always run as a **separate fresh `delegate_task`** call, batched once per milestone/feature by default to conserve quota). Optionally ask for an **`escalation_fallback`** model (e.g., fresh `self` or another provider) in case the primary Escalation Reviewer hits quota/rate limits mid-run.
 3. **If ANY role is missing, ambiguous, or unconfirmed:**
    - **STOP.** Do not create a plan, do not create `.workflow/state.json`, and do not delegate.
    - Ask the user (in their language) in **one batched message** to confirm which available model/provider (and optional reasoning/effort options) to assign to each unconfirmed role, presenting concise relevant options from `orchestrator_capabilities`. Explicitly ask whether **Default Reviewer** should stay on `self` (you) or use another model.
@@ -53,7 +53,12 @@ Run once immediately after Phase 0 completes:
    - `acceptance_criteria` are objectively verifiable from `git diff` or `verify_cmd` output.
    - `files` lists every expected file to create, modify, or delete (used for overlap detection).
    - `verify_cmd` sets a fast task-level test/typecheck/lint command where applicable (or `null` to use `default_verify_cmd`).
-   - `risk_tags` ⊆ `auth, concurrency, deserialisation, db_migration, db, perf_critical`. Auto-escalation applies to `auth`, `concurrency`, `deserialisation`, `db_migration`. Tag honestly—aim for ~5–10% of tasks reaching Escalation Review.
+   - `risk_tags` ⊆ `auth, concurrency, deserialisation, db_migration, db, perf_critical`. Tag **strictly**—aim for ~5–10% of tasks:
+     - `auth`: core authn/authz, JWT/session verification, crypto, RBAC policies (NOT merely attaching existing auth middleware to a route).
+     - `concurrency`: shared mutable state, locks, races, idempotency (NOT routine `async/await`).
+     - `deserialisation`: unsafe/binary/dynamic parsers (NOT standard JSON + Zod/Pydantic schema validation).
+     - `db_migration`: schema changes risking locks or data loss (NOT ordinary queries).
+     - `db`, `perf_critical`: escalate only on a concrete, nameable concern.
 3. **Initialize `.workflow/state.json`:** If inside a git repo, add `.workflow/` to `.git/info/exclude` first so workflow state stays out of `git diff` and commits. Then write `.workflow/state.json`:
 
 ```json
@@ -62,11 +67,13 @@ Run once immediately after Phase 0 completes:
   "roles": {
     "worker": { "providerInstanceId": "...", "model": "...", "options": {} },
     "default_reviewer": "self",
-    "escalation_reviewer": { "providerInstanceId": "...", "model": "...", "options": {} }
+    "escalation_reviewer": { "providerInstanceId": "...", "model": "...", "options": {} },
+    "escalation_fallback": null
   },
   "parallelism_cap": 3,
   "default_verify_cmd": null,
   "baseline_notes": null,
+  "escalation_queue": [],
   "tasks": [
     {
       "id": 1,
@@ -91,7 +98,8 @@ Run once immediately after Phase 0 completes:
 ```
 
 Task `status` values: `pending | in_progress | awaiting_review | awaiting_escalation | blocked | failed | done`.
-Each `escalations` entry: `{"attempt": 0, "reason": "...", "verdict": "pass|fail|need_context|null", "minor_findings": []}`.
+Each `escalations` entry: `{"attempt": 0, "reason": "...", "verdict": "pass|fail|need_context|null", "had_blocker": false, "minor_findings": []}`.
+Each `escalation_queue` entry: `{"task": 1, "lenses": ["security"], "reason": "...", "targets": [{"file": "...", "where": "..."}]}`.
 Each `plan_amendments` entry: `{"type": "tactical|approved", "reason": "...", "changes": "..."}`.
 
 ---
@@ -105,11 +113,13 @@ Each `plan_amendments` entry: `{"type": "tactical|approved", "reason": "...", "c
 | `in_progress` | Worker returns `status: done` | `awaiting_review` | Run Default Review (`conformance.md`) |
 | `awaiting_review` | `pass` | `done` | Merge worktree branch if used; schedule next ready tasks |
 | `awaiting_review` | `flagged` and `retry_count < 2` | `in_progress` | `retry_count += 1`; set `feedback` to `issues`; delegate fresh Worker |
-| `awaiting_review` | `escalated` | `awaiting_escalation` | Delegate fresh Escalation Reviewer (`escalation.md`) |
+| `awaiting_review` | `escalated` (normal — default) | `done` | Merge worktree if used; append to `escalation_queue` for 1 batched Escalation Review in Phase 3; schedule next ready tasks |
+| `awaiting_review` | `escalated` (irreversible/foundational blocker only) | `awaiting_escalation` | Dispatch 1 pre-bundled Escalation Reviewer call now before dependents start |
 | `awaiting_escalation` | `pass` | `done` | Record any `minor` findings; merge worktree if used; schedule next |
-| `awaiting_escalation` | `need_context` (first time for this escalation) | `awaiting_escalation` | Delegate fresh Escalation Reviewer with the exact named items |
+| `awaiting_escalation` | `need_context` (first time for this escalation) | `awaiting_escalation` | Supply the exact named snippets inline once in a fresh Escalation call |
 | `awaiting_escalation` | `need_context` (already supplied once) | `blocked` | Pause task and ask human |
-| `awaiting_escalation` | `fail` and `retry_count < 2` | `in_progress` | `retry_count += 1`; forward `blocker`/`major` findings as `feedback`; delegate fresh Worker (re-escalation mandatory after fix) |
+| `awaiting_escalation` | `fail` (`major` only) and `retry_count < 2` | `in_progress` | `retry_count += 1`; forward findings as `feedback` to Worker; **Default Reviewer verifies the fix + `verify_cmd`** (no Escalation re-call) |
+| `awaiting_escalation` | `fail` (contains `blocker`) and `retry_count < 2` | `in_progress` | `retry_count += 1`; forward findings as `feedback` to Worker; after Default Review passes, re-escalate **only** the fixed `blocker` hunk(s) |
 | `awaiting_review` / `awaiting_escalation` | `flagged` or `fail` and `retry_count == 2` | `blocked` | Pause task and ask human (Section 6) |
 | any non-done | upstream dependency becomes `failed` | `blocked` | Include affected downstream tasks in human checkpoint |
 | `blocked` | human resolves | `in_progress` or `failed` | Apply human decision (update `feedback` / `plan_amendments` if needed) |
@@ -143,10 +153,11 @@ Delegated children receive no parent history, so include everything they need in
   - Include: `task id`, `attempt`, `spec`, `files`, `acceptance_criteria`, `verify_cmd` (or `default_verify_cmd`), brief pointers to key existing files/interfaces, and (when `attempt > 0`) **only** the `feedback` issues to fix.
 - **Default Reviewer brief (only if `default_reviewer != "self"`, `role: "review"`):**
   - Instruct the child: *"First read `~/.agents/skills/reviewer/conformance.md` and follow it strictly. Do not read `escalation.md`. Start no subagents."*
-  - Include: `task id`, `attempt`, `spec`, `files`, `acceptance_criteria`, `verify_cmd`, `baseline_notes` (if any), whether the task had a prior escalation `fail`, the Worker's report, and the diff target (`git diff` or branch/worktree name).
-- **Escalation Reviewer brief (`role: "review"` — 1 focused call per escalated task):**
-  - Instruct the child: *"First read `~/.agents/skills/reviewer/escalation.md` and follow it strictly. Do not read `conformance.md`. Audit ONLY the listed `lenses` and skip unlisted categories. Start no subagents."*
-  - Include **only**: `task id`, `spec`, `acceptance_criteria`, conformance review `summary`, `escalation.lenses`, `escalation.reason`, and the exact `escalation.targets` (file paths + symbols/line ranges, plus diff branch if on a worktree). Keep the scope narrow.
+  - Include: `task id`, `attempt`, `spec`, `files`, `acceptance_criteria`, `verify_cmd`, `baseline_notes` (if any), whether the task is fixing a prior `blocker` vs `major` escalation finding, the Worker's report, and the diff target (`git diff` or branch/worktree name).
+- **Escalation Reviewer brief (`role: "review"` — single-turn, pre-bundled, quota-saving):**
+  - **Pre-bundle to eliminate tool-call turns:** You (the Orchestrator) read `~/.agents/skills/reviewer/escalation.md` and extract the exact risky `git diff` hunks (with ~20–30 lines of surrounding context) for all queued task(s). Embed the triggered lens rubric, YAML output format, task spec/summary, `lenses`, `reason`, and diff hunks **directly inline** in the `task` brief (or in one `.workflow/escalation-bundle.md` file if large).
+  - Instruct the child: *"All diff hunks, lenses, and rules are provided below. Audit ONLY the listed `lenses` and respond in a single turn directly from the provided diff. Do NOT call file or shell tools unless a critical verdict strictly requires checking a missing symbol. Start no subagents."*
+  - **Quota / rate-limit fallback:** If the Escalation Reviewer fails due to quota/rate limit, use `roles.escalation_fallback` if pre-approved in Phase 0 (and note it in `.workflow/state.json`); otherwise hold only the escalation check and ask the user whether to use a fallback model, wait for reset, or skip.
 
 ---
 
@@ -162,14 +173,17 @@ Delegated children receive no parent history, so include everything they need in
 
 ---
 
-## 7. Phase 3 — Completion
+## 7. Phase 3 — Integration, Batched Escalation & Completion
 
 When every task is `done` or `failed` (none `pending`, `in_progress`, `awaiting_*`, or `blocked`):
-1. **Final integration check:** If `default_verify_cmd` is set and multiple tasks completed, run it once locally to verify everything works together (check exit code; inspect only failure output, ignoring documented `baseline_notes`). If a new cross-task regression appears, add one targeted fix task for the Worker (logged in `plan_amendments`) and complete the normal review loop before closing.
-2. Save the final `.workflow/state.json`.
-3. Report a concise summary to the user (in their language):
+1. **Final integration check:** If `default_verify_cmd` is set and multiple tasks completed, run it once locally to verify everything works together (check exit code; inspect only failure output, ignoring documented `baseline_notes`). If a new cross-task regression appears, add one targeted fix task for the Worker (logged in `plan_amendments`) and complete Default Review before continuing.
+2. **Batched Escalation Review (at most 1 call):** If `escalation_queue` is non-empty, assemble **one** pre-bundled Escalation Reviewer brief covering all queued risky hunks and their triggered `lenses`, then dispatch a single fresh `delegate_task`.
+   - On `pass`: clear `escalation_queue`, log any `minor` findings, and proceed to Step 3.
+   - On `fail`: dispatch Worker fix(es) for the affected task(s) (respecting the 2-retry cap). Verify `major`-only fixes with Default Review + `verify_cmd` (no re-call to Escalation Reviewer); re-escalate **only** fixed `blocker` hunk(s) once.
+3. Save the final `.workflow/state.json`.
+4. Report a concise summary to the user (in their language):
    - Tasks completed and files touched
    - Verification and integration check results
-   - Escalations performed, verdicts, and any `minor` findings
+   - Escalations performed (including if fallback was used), verdicts, and any `minor` findings
    - Failed/skipped tasks with reasons
    - Recommended follow-ups
