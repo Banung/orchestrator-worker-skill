@@ -30,7 +30,8 @@ Execute this gate **before** planning, editing, or delegating anything:
    - **Escalation Reviewer** — deep reviewer for risky slices (`role: "review"`, always run as a **separate fresh `delegate_task`** call, batched once per milestone/feature by default to conserve quota). Optionally ask for an **`escalation_fallback`** model (e.g., fresh `self` or another provider) in case the primary Escalation Reviewer hits quota/rate limits mid-run.
 3. **If ANY role is missing, ambiguous, or unconfirmed:**
    - **STOP.** Do not create a plan, do not create `.workflow/state.json`, and do not delegate.
-   - Ask the user (in their language) in **one batched message** to confirm which available model/provider (and optional reasoning/effort options) to assign to each unconfirmed role, presenting concise relevant options from `orchestrator_capabilities`. Explicitly ask whether **Default Reviewer** should stay on `self` (you) or use another model.
+   - Ask the user (in their language) in **one batched message** to confirm which available model/provider (and reasoning/thinking level in `options`) to assign to each unconfirmed role, presenting concise relevant options from `orchestrator_capabilities`. Explicitly ask whether **Default Reviewer** should stay on `self` (you) or use another model.
+   - Recommend quota-saving thinking defaults when the provider supports reasoning levels: **Worker** at `medium` for routine tasks (bump to `high` per task only for complex logic/retries), **Orchestrator** at `high` (avoid `xhigh`), and **Escalation Reviewer** at `medium` (bump to `high` only for heavy security/concurrency audits).
    - If the project requirements themselves have blocking ambiguities, batch those questions into the same message.
 4. **If a requested provider/model is unavailable** in `orchestrator_capabilities`, report it clearly and ask the user to choose an available alternative. Never silently substitute another model or fall back to doing Worker tasks yourself.
 
@@ -44,6 +45,7 @@ Run once immediately after Phase 0 completes:
 
 1. **Discovery (existing / brownfield repos — skip for greenfield):** Before drafting tasks, run a focused read-only inspection:
    - Check `git status --short` to detect pre-existing uncommitted changes (if dirty, note them so they are not mixed into task diffs or lost when branching `worktree`s; ask the user how to handle them if they overlap planned files).
+   - Check for repo-level rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`) and record their path(s) in `repo_rules` so delegated Workers inherit project conventions automatically.
    - Read the actual existing files, exports, types, schemas, and conventions that planned tasks will touch or depend on—verify real file paths and signatures instead of guessing from directory names.
    - Inspect project configs (`package.json`, `pyproject.toml`, `Makefile`, etc.) to identify real test/typecheck/lint commands, and check whether the baseline currently passes so pre-existing failures are recorded in `baseline_notes` rather than blamed on the Worker.
 2. **Decompose into tasks:** Build an acyclic, dependency-ordered task list:
@@ -51,7 +53,8 @@ Run once immediately after Phase 0 completes:
    - One clear objective per task, sized for the Worker to finish in one pass (typically ≤ 5 files).
    - `spec` states exact interfaces, signatures, routes, and data shapes other tasks rely on.
    - `acceptance_criteria` are objectively verifiable from `git diff` or `verify_cmd` output.
-   - `files` lists every expected file to create, modify, or delete (used for overlap detection).
+   - `files` lists every expected file to create, modify, or delete (used for overlap detection); `do_not_touch` optionally lists sensitive/adjacent files or modules the Worker must leave untouched.
+   - `effort` optionally overrides the Worker's thinking level (`medium` for routine/CRUD/wiring, `high` for complex logic; `null` uses the role default).
    - `verify_cmd` sets a fast task-level test/typecheck/lint command where applicable (or `null` to use `default_verify_cmd`).
    - `risk_tags` ⊆ `auth, concurrency, deserialisation, db_migration, db, perf_critical`. Tag **strictly**—aim for ~5–10% of tasks:
      - `auth`: core authn/authz, JWT/session verification, crypto, RBAC policies (NOT merely attaching existing auth middleware to a route).
@@ -71,6 +74,7 @@ Run once immediately after Phase 0 completes:
     "escalation_fallback": null
   },
   "parallelism_cap": 3,
+  "repo_rules": [],
   "default_verify_cmd": null,
   "baseline_notes": null,
   "escalation_queue": [],
@@ -82,8 +86,10 @@ Run once immediately after Phase 0 completes:
       "status": "pending",
       "depends_on": [],
       "files": ["path/to/file.ts"],
+      "do_not_touch": [],
       "acceptance_criteria": ["..."],
       "verify_cmd": null,
+      "effort": null,
       "risk_tags": [],
       "retry_count": 0,
       "feedback": null,
@@ -149,8 +155,9 @@ A task never skips Default Review.
 Delegated children receive no parent history, so include everything they need in `task`:
 
 - **Worker brief (`role: "implementation"`):**
-  - Instruct the child: *"First read `~/.agents/skills/worker/SKILL.md` and follow it strictly. Do the work yourself; start no subagents."*
-  - Include: `task id`, `attempt`, `spec`, `files`, `acceptance_criteria`, `verify_cmd` (or `default_verify_cmd`), brief pointers to key existing files/interfaces, and (when `attempt > 0`) **only** the `feedback` issues to fix.
+  - Apply task `effort` (if set, or bump to `high` on retries when supported) via `target.options` instead of leaving every routine task on expensive high thinking.
+  - Instruct the child: *"First read `~/.agents/skills/worker/SKILL.md` (and `<repo_rules>` if present) and follow it strictly. Do the work yourself; start no subagents."*
+  - Include: `task id`, `attempt`, `spec`, `files`, `do_not_touch` (if any), `acceptance_criteria`, `verify_cmd` (or `default_verify_cmd`), brief pointers to key existing files/interfaces, and (when `attempt > 0`) **only** the `feedback` issues to fix.
 - **Default Reviewer brief (only if `default_reviewer != "self"`, `role: "review"`):**
   - Instruct the child: *"First read `~/.agents/skills/reviewer/conformance.md` and follow it strictly. Do not read `escalation.md`. Start no subagents."*
   - Include: `task id`, `attempt`, `spec`, `files`, `acceptance_criteria`, `verify_cmd`, `baseline_notes` (if any), whether the task is fixing a prior `blocker` vs `major` escalation finding, the Worker's report, and the diff target (`git diff` or branch/worktree name).

@@ -39,12 +39,12 @@ Orchestrator (Phase 3)  ->  local integration check -> 1 batched pre-bundled Esc
                               └── fail (blocker) -> Worker fix -> targeted re-escalation -> final summary
 ```
 
-1. **Role confirmation (Phase 0).** Queries `orchestrator_capabilities` and confirms `worker`, `default_reviewer` (`self` or separate model), `escalation_reviewer`, and an optional `escalation_fallback` in case of quota/rate limits.
-2. **Discovery & planning (Phase 1, once).** On existing (brownfield) repos, checks `git status`, reads real target files/interfaces/conventions, and records `baseline_notes` for pre-existing test/build state before decomposing the project into an acyclic task graph with expected `files`, `acceptance_criteria`, `verify_cmd`, and strict `risk_tags` (avoiding artificial over-splitting on small or tightly coupled changes). Initializes `.workflow/state.json` (excluded from git via `.git/info/exclude`). Tactical adjustments to downstream `pending` tasks discovered mid-flight are logged in `plan_amendments`; material scope/architecture changes still pause for human approval.
+1. **Role confirmation (Phase 0).** Queries `orchestrator_capabilities` and confirms `worker`, `default_reviewer` (`self` or separate model), `escalation_reviewer`, an optional `escalation_fallback`, and quota-saving thinking/effort levels (`medium` default for routine worker tasks, `high` for orchestrator & complex tasks).
+2. **Discovery & planning (Phase 1, once).** On existing (brownfield) repos, checks `git status`, locates repo rule files (`AGENTS.md` / `GEMINI.md`), reads real target files/interfaces/conventions, and records `baseline_notes` for pre-existing test/build state before decomposing the project into an acyclic task graph with `files`, optional `do_not_touch` boundaries, `effort`, `acceptance_criteria`, `verify_cmd`, and strict `risk_tags` (avoiding artificial over-splitting on small or tightly coupled changes). Initializes `.workflow/state.json` (excluded from git via `.git/info/exclude`). Tactical adjustments to downstream `pending` tasks discovered mid-flight are logged in `plan_amendments`; material scope/architecture changes still pause for human approval.
 3. **Delegation & parallelism (Phase 2).** Dispatches `delegate_task` (`mode: "async"`) for ready tasks:
    - Single task: `isolation: "shared"`.
    - Parallel independent tasks (disjoint `files`, up to `parallelism_cap = 3`): `isolation: "worktree"` (committing completed prerequisites first, merging passing worktrees back, and running `default_verify_cmd` after merging a parallel batch) or sequential `shared` if no intermediate commits are desired.
-4. **Worker.** Implements only its assigned task directly with native tools, runs `verify_cmd`, and returns a compact `worker_report`.
+4. **Worker.** Reads repo rules (`AGENTS.md` if present), implements only its assigned task within `files` (respecting `do_not_touch`), runs `verify_cmd`, stops fast if the same tool/command fails twice, and returns a compact `worker_report`.
 5. **Default Review (`conformance.md`).** Checks actual `git diff` and verification output against the plan and acceptance criteria. Fixes conformance failures before queuing escalation. Applies strict trigger rules so routine CRUD, standard JSON/Zod parsing, routine `async/await`, and attaching existing auth middleware do not waste escalation quota.
 6. **Batched, Single-Turn Escalation Review (`escalation.md`).** By default, risky hunks are queued into `escalation_queue` and audited together in **one single fresh `delegate_task`** at Phase 3 (after tests/integration pass), with the orchestrator pre-bundling the exact diff hunks and triggered `lenses` inline so the reviewer answers in 1 turn without exploratory tool calls. `major` fixes are verified by Default Review; only `blocker` fixes trigger a targeted re-escalation.
 7. **Retries & human checkpoints.** Max 2 retries per task (`flagged` or escalation `fail`). At `retry_count == 2` and still failing, the task pauses as `blocked` and asks you whether to retry with guidance, skip as `failed`, or amend the plan.
@@ -64,6 +64,7 @@ State lives on disk in the target repository (excluded via `.git/info/exclude` s
     "escalation_fallback": null
   },
   "parallelism_cap": 3,
+  "repo_rules": ["AGENTS.md"],
   "default_verify_cmd": "npm test",
   "baseline_notes": null,
   "escalation_queue": [],
@@ -75,8 +76,10 @@ State lives on disk in the target repository (excluded via `.git/info/exclude` s
       "status": "pending | in_progress | awaiting_review | awaiting_escalation | blocked | failed | done",
       "depends_on": [],
       "files": ["src/example.ts"],
+      "do_not_touch": [],
       "acceptance_criteria": ["..."],
       "verify_cmd": null,
+      "effort": "medium",
       "risk_tags": [],
       "retry_count": 0,
       "feedback": null,

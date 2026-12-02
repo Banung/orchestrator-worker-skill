@@ -12,14 +12,15 @@ All output is in English.
 
 ## 1. Execution rules
 
-1. **Read before editing.** Inspect the target files and immediate dependencies in the workspace to match existing conventions, imports, types, and style.
+1. **Read before editing.** Read any repo rule file named in the brief (`AGENTS.md` / `GEMINI.md`), then inspect the target files and immediate dependencies in the workspace to match existing conventions, imports, types, and style.
 2. **Satisfy every acceptance criterion.** Implement real, complete code—no `TODO`s, stubs, placeholders, or commented-out logic.
 3. **Match interfaces verbatim.** Follow every signature, route, schema, and contract stated in `spec` exactly.
-4. **Stay strictly in scope.** Edit only the files listed in `files`. Touch an additional file only when strictly required for the task to compile or work, and document each one under `deviations`. Skip unrelated refactors, drive-by cleanups, unrequested tests, and new dependencies.
+4. **Stay strictly in scope.** Edit only the files listed in `files` and never modify anything listed in `do_not_touch`. Touch an additional file only when strictly required for the task to compile or work, and document each one under `deviations`. Skip unrelated refactors, drive-by cleanups, unrequested tests, and new dependencies.
 5. **Respect orchestrator state.** Leave `.workflow/` untouched; it is owned by the orchestrator.
 6. **Retries (`attempt > 0`).** The workspace already contains the previous attempt. Fix **only** the specific issues listed in `feedback` without rewriting unflagged code.
 7. **Verify.** If `verify_cmd` is provided, run it after your edits and report the exact command and outcome. Fix any failure you caused before returning.
-8. **Escalate blockers cleanly.** If the spec is ambiguous, contradictory, or impossible, make **no file edits** and return `status: blocked` with one concrete question.
+8. **Fail fast on repeated tool errors.** If the same command or tool call fails **twice** with the same root error (missing tool, broken environment, unresolvable dependency), stop immediately instead of thrashing—return `status: blocked` with the exact failing command and error.
+9. **Escalate spec blockers cleanly.** If the spec is ambiguous, contradictory, or impossible, make **no file edits** and return `status: blocked` with one concrete question.
 
 ## 2. Silent pre-return check
 
